@@ -13,6 +13,493 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Create mod files
+        shell: bash
+        run: |
+          set -e
+          mkdir -p src
+          cat > mod.json <<'END_OF_FILE'
+          {
+              "geode": "4.10.2",
+              "gd": { "win": "2.2074", "android": "2.2074" },
+              "version": "v1.0.0",
+              "id": "autodeco.script-runner",
+              "name": "Script Runner",
+              "developer": "Me",
+              "description": "Run Lua scripts in the level editor."
+          }
+          END_OF_FILE
+          cat > CMakeLists.txt <<'END_OF_FILE'
+          cmake_minimum_required(VERSION 3.21)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64")
+          set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+
+          project(ScriptRunner VERSION 1.0.0 LANGUAGES C CXX)
+
+          if (NOT DEFINED ENV{GEODE_SDK})
+              message(FATAL_ERROR "Unable to find Geode SDK")
+          endif()
+          add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
+
+          CPMAddPackage(NAME lua GIT_REPOSITORY https://github.com/lua/lua.git GIT_TAG v5.4.7 DOWNLOAD_ONLY YES)
+
+          set(LUA_FILES)
+          foreach(name lapi lauxlib lbaselib lcode lctype ldebug ldo ldump lfunc lgc llex lmathlib lmem
+                  lobject lopcodes lparser lstate lstring lstrlib ltable ltablib ltm lundump lutf8lib lvm lzio)
+              list(APPEND LUA_FILES ${lua_SOURCE_DIR}/${name}.c)
+          endforeach()
+          # compile Lua as C++ so script errors unwind safely
+          set_source_files_properties(${LUA_FILES} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xc++;-w" SKIP_PRECOMPILE_HEADERS ON)
+
+          add_library(${PROJECT_NAME} SHARED src/main.cpp src/engine.cpp ${LUA_FILES})
+          target_include_directories(${PROJECT_NAME} PRIVATE ${lua_SOURCE_DIR})
+
+          setup_geode_mod(${PROJECT_NAME})
+          END_OF_FILE
+          cat > src/engine.hpp <<'END_OF_FILE'
+          #pragma once
+          #include <string>
+          #include <vector>
+
+          namespace runner {
+              struct Obj { int uid; int id; float x; float y; };
+
+              // The game side. Coordinates are level coordinates (first block = 15, 15).
+              struct Host {
+                  virtual ~Host() = default;
+                  virtual void create(std::string const& objectString) = 0;
+                  virtual std::vector<Obj> objects(bool selectedOnly) = 0;
+                  virtual void move(std::vector<int> const& uids, float dx, float dy) = 0;
+                  virtual void remove(std::vector<int> const& uids) = 0;
+              };
+
+              // Returns the text to show the user; ok is false if the script failed.
+              std::string run(Host& host, std::string const& code, bool& ok);
+          }
+          END_OF_FILE
+          cat > src/engine.cpp <<'END_OF_FILE'
+          // Lua is compiled as C++ (see CMakeLists.txt), so no extern "C" here.
+          #include <lua.h>
+          #include <lauxlib.h>
+          #include <lualib.h>
+
+          #include <cmath>
+          #include <cstdio>
+          #include <set>
+          #include "engine.hpp"
+
+          namespace runner {
+          namespace {
+              constexpr int MAX_OBJECTS = 20000;
+              constexpr int MAX_STEPS = 500;   // x 100k instructions
+
+              struct State {
+                  Host* host;
+                  std::string log;
+                  int created = 0;
+                  int steps = 0;
+              };
+
+              State& state(lua_State* L) { return **static_cast<State**>(lua_getextraspace(L)); }
+
+              void countCreated(lua_State* L, int n) {
+                  auto& s = state(L);
+                  if (s.created + n > MAX_OBJECTS) luaL_error(L, "object limit reached (%d per run)", MAX_OBJECTS);
+                  s.created += n;
+              }
+
+              double finite(lua_State* L, int i) {
+                  double v = luaL_checknumber(L, i);
+                  luaL_argcheck(L, std::isfinite(v) && std::fabs(v) < 1e7, i, "number out of range");
+                  return v;
+              }
+
+              std::string num(double v) {
+                  char buf[32];
+                  std::snprintf(buf, sizeof(buf), "%.3f", v);
+                  return buf;
+              }
+
+              // gd.place(id, x, y, {rotation=, scale=, groups={}, flipX=, flipY=, props={[key]=value}})
+              int l_place(lua_State* L) {
+                  int id = static_cast<int>(luaL_checkinteger(L, 1));
+                  luaL_argcheck(L, id > 0, 1, "object id must be positive");
+                  std::string o = "1," + std::to_string(id) + ",2," + num(finite(L, 2)) + ",3," + num(finite(L, 3));
+
+                  if (!lua_isnoneornil(L, 4)) {
+                      luaL_checktype(L, 4, LUA_TTABLE);
+                      auto number = [&](char const* name, char const* key) {
+                          if (lua_getfield(L, 4, name) != LUA_TNIL) o += std::string(",") + key + "," + num(finite(L, -1));
+                          lua_pop(L, 1);
+                      };
+                      auto flag = [&](char const* name, char const* key) {
+                          lua_getfield(L, 4, name);
+                          if (lua_toboolean(L, -1)) o += std::string(",") + key + ",1";
+                          lua_pop(L, 1);
+                      };
+                      number("rotation", "6");
+                      number("scale", "32");
+                      flag("flipX", "4");
+                      flag("flipY", "5");
+
+                      if (lua_getfield(L, 4, "groups") == LUA_TTABLE) {
+                          std::string groups;
+                          int n = static_cast<int>(lua_rawlen(L, -1));
+                          for (int i = 1; i <= n; i++) {
+                              lua_rawgeti(L, -1, i);
+                              int g = static_cast<int>(luaL_checkinteger(L, -1));
+                              luaL_argcheck(L, g > 0 && g <= 9999, 4, "group must be 1-9999");
+                              if (!groups.empty()) groups += '.';
+                              groups += std::to_string(g);
+                              lua_pop(L, 1);
+                          }
+                          if (!groups.empty()) o += ",57," + groups;
+                      }
+                      lua_pop(L, 1);
+
+                      if (lua_getfield(L, 4, "props") == LUA_TTABLE) {
+                          lua_pushnil(L);
+                          while (lua_next(L, -2)) {
+                              luaL_argcheck(L, lua_isinteger(L, -2), 4, "props keys must be whole numbers");
+                              auto key = lua_tointeger(L, -2);
+                              std::string value = luaL_tolstring(L, -1, nullptr);
+                              lua_pop(L, 1);
+                              luaL_argcheck(L, value.find_first_of(",;") == std::string::npos, 4, "props values cannot contain , or ;");
+                              o += "," + std::to_string(key) + "," + value;
+                              lua_pop(L, 1);
+                          }
+                      }
+                      lua_pop(L, 1);
+                  }
+                  countCreated(L, 1);
+                  state(L).host->create(o + ";");
+                  return 0;
+              }
+
+              // gd.raw("1,1,2,15,3,15;...") : level object strings
+              int l_raw(lua_State* L) {
+                  std::string s = luaL_checkstring(L, 1);
+                  if (s.empty()) return 0;
+                  if (s.back() != ';') s += ';';
+                  int n = 0;
+                  for (char c : s) n += c == ';';
+                  countCreated(L, n);
+                  state(L).host->create(s);
+                  return 0;
+              }
+
+              int pushObjects(lua_State* L, bool selectedOnly) {
+                  auto list = state(L).host->objects(selectedOnly);
+                  lua_createtable(L, static_cast<int>(list.size()), 0);
+                  int i = 1;
+                  for (auto const& o : list) {
+                      lua_createtable(L, 0, 4);
+                      lua_pushinteger(L, o.uid); lua_setfield(L, -2, "uid");
+                      lua_pushinteger(L, o.id);  lua_setfield(L, -2, "id");
+                      lua_pushnumber(L, o.x);    lua_setfield(L, -2, "x");
+                      lua_pushnumber(L, o.y);    lua_setfield(L, -2, "y");
+                      lua_rawseti(L, -2, i++);
+                  }
+                  return 1;
+              }
+              int l_objects(lua_State* L) { return pushObjects(L, false); }
+              int l_selected(lua_State* L) { return pushObjects(L, true); }
+
+              // accepts one object or a list of objects
+              std::vector<int> uids(lua_State* L, int arg) {
+                  luaL_checktype(L, arg, LUA_TTABLE);
+                  std::vector<int> out;
+                  auto add = [&](int index) {
+                      if (lua_getfield(L, index, "uid") != LUA_TNUMBER) luaL_error(L, "expected an object from gd.objects()");
+                      out.push_back(static_cast<int>(lua_tointeger(L, -1)));
+                      lua_pop(L, 1);
+                  };
+                  bool single = lua_getfield(L, arg, "uid") != LUA_TNIL;
+                  lua_pop(L, 1);
+                  if (single) { add(arg); return out; }
+                  int n = static_cast<int>(lua_rawlen(L, arg));
+                  for (int i = 1; i <= n; i++) {
+                      lua_rawgeti(L, arg, i);
+                      luaL_checktype(L, -1, LUA_TTABLE);
+                      add(lua_gettop(L));
+                      lua_pop(L, 1);
+                  }
+                  return out;
+              }
+
+              int l_move(lua_State* L) {
+                  auto list = uids(L, 1);
+                  float dx = static_cast<float>(finite(L, 2)), dy = static_cast<float>(finite(L, 3));
+                  state(L).host->move(list, dx, dy);
+                  return 0;
+              }
+              int l_delete(lua_State* L) {
+                  state(L).host->remove(uids(L, 1));
+                  return 0;
+              }
+
+              int l_print(lua_State* L) {
+                  auto& log = state(L).log;
+                  for (int i = 1, n = lua_gettop(L); i <= n; i++) {
+                      std::string s = luaL_tolstring(L, i, nullptr);
+                      if (log.size() < 600) log += (i > 1 ? " " : "") + s.substr(0, 200);
+                      lua_pop(L, 1);
+                  }
+                  if (log.size() < 600) log += '\n';
+                  return 0;
+              }
+
+              // stops endless loops from freezing the game
+              void hook(lua_State* L, lua_Debug*) {
+                  if (++state(L).steps > MAX_STEPS) {
+                      lua_sethook(L, hook, LUA_MASKCOUNT, 1);
+                      luaL_error(L, "script ran too long (endless loop?)");
+                  }
+              }
+          }
+
+          std::string run(Host& host, std::string const& code, bool& ok) {
+              State s{&host, {}};
+              lua_State* L = luaL_newstate();
+              if (!L) { ok = false; return "could not start Lua"; }
+              *static_cast<State**>(lua_getextraspace(L)) = &s;
+
+              // no io / os / package: scripts cannot touch files or the phone/PC
+              luaL_requiref(L, "_G", luaopen_base, 1);
+              luaL_requiref(L, "math", luaopen_math, 1);
+              luaL_requiref(L, "string", luaopen_string, 1);
+              luaL_requiref(L, "table", luaopen_table, 1);
+              luaL_requiref(L, "utf8", luaopen_utf8, 1);
+              lua_settop(L, 0);
+              for (char const* name : {"dofile", "loadfile", "load"}) {
+                  lua_pushnil(L);
+                  lua_setglobal(L, name);
+              }
+              lua_pushcfunction(L, l_print);
+              lua_setglobal(L, "print");
+
+              luaL_Reg const api[] = {
+                  {"place", l_place}, {"raw", l_raw}, {"objects", l_objects}, {"selected", l_selected},
+                  {"move", l_move}, {"delete", l_delete}, {nullptr, nullptr},
+              };
+              luaL_newlib(L, api);
+              lua_setglobal(L, "gd");
+
+              lua_sethook(L, hook, LUA_MASKCOUNT, 100000);
+              ok = luaL_loadbufferx(L, code.data(), code.size(), "=script", "t") == LUA_OK
+                  && lua_pcall(L, 0, 0, 0) == LUA_OK;
+
+              std::string result = s.log;
+              if (!ok) {
+                  char const* err = lua_tostring(L, -1);
+                  result += std::string("Error: ") + (err ? err : "unknown");
+              } else {
+                  result += "Done. Objects added: " + std::to_string(s.created);
+              }
+              lua_close(L);
+              return result;
+          }
+          }
+          END_OF_FILE
+          cat > src/main.cpp <<'END_OF_FILE'
+          #include <Geode/Geode.hpp>
+          #include <Geode/ui/Popup.hpp>
+          #include <Geode/utils/file.hpp>
+          #include <Geode/modify/EditorPauseLayer.hpp>
+
+          #include <algorithm>
+          #include <unordered_set>
+          #include "engine.hpp"
+
+          using namespace geode::prelude;
+
+          namespace {
+              constexpr float GROUND = 90.f;  // level y = on-screen y - 90
+
+              class EditorHost : public runner::Host {
+                  LevelEditorLayer* m_lel;
+
+                  std::vector<GameObject*> find(std::vector<int> const& uids) {
+                      std::unordered_set<int> wanted(uids.begin(), uids.end());
+                      std::vector<GameObject*> out;
+                      for (auto obj : CCArrayExt<GameObject*>(m_lel->m_objects)) {
+                          if (wanted.count(obj->m_uniqueID)) out.push_back(obj);
+                      }
+                      return out;
+                  }
+
+              public:
+                  EditorHost(LevelEditorLayer* lel) : m_lel(lel) {}
+
+                  void create(std::string const& str) override {
+                      m_lel->createObjectsFromString(str, false, false);
+                  }
+
+                  std::vector<runner::Obj> objects(bool selectedOnly) override {
+                      std::vector<runner::Obj> out;
+                      auto add = [&](GameObject* o) {
+                          if (o->m_objectID > 0) {
+                              out.push_back({o->m_uniqueID, o->m_objectID, o->getPositionX(), o->getPositionY() - GROUND});
+                          }
+                      };
+                      if (!selectedOnly) {
+                          for (auto obj : CCArrayExt<GameObject*>(m_lel->m_objects)) add(obj);
+                          return out;
+                      }
+                      // returns a list for both single and multi selection
+                      if (auto list = m_lel->m_editorUI->getSelectedObjects()) {
+                          for (auto obj : CCArrayExt<GameObject*>(list)) add(obj);
+                      }
+                      return out;
+                  }
+
+                  void move(std::vector<int> const& uids, float dx, float dy) override {
+                      for (auto obj : find(uids)) m_lel->m_editorUI->moveObject(obj, {dx, dy});
+                  }
+
+                  void remove(std::vector<int> const& uids) override {
+                      auto list = find(uids);
+                      m_lel->m_editorUI->deselectAll();
+                      for (auto obj : list) m_lel->removeObject(obj, false);
+                  }
+              };
+
+              void runCode(LevelEditorLayer* lel, std::string const& code) {
+                  if (code.empty()) {
+                      FLAlertLayer::create("Script Runner", "Nothing to run. Copy a script first.", "OK")->show();
+                      return;
+                  }
+                  EditorHost host(lel);
+                  bool ok = false;
+                  auto text = runner::run(host, code, ok);
+                  // "<" starts a colour tag in GD popups
+                  std::replace(text.begin(), text.end(), '<', '(');
+                  FLAlertLayer::create(ok ? "Script Runner" : "Script failed", text, "OK")->show();
+              }
+
+              class ScriptPopup : public geode::Popup<LevelEditorLayer*> {
+                  static constexpr int PER_PAGE = 4;
+                  LevelEditorLayer* m_lel = nullptr;
+                  std::vector<std::filesystem::path> m_files;
+                  CCMenu* m_list = nullptr;
+                  int m_page = 0;
+                  EventListener<Task<Result<std::filesystem::path>>> m_pick;
+
+                  void button(CCMenu* menu, char const* text, CCPoint pos, SEL_MenuHandler handler, int tag = 0) {
+                      auto sprite = ButtonSprite::create(text);
+                      sprite->setScale(.65f);
+                      auto btn = CCMenuItemSpriteExtra::create(sprite, this, handler);
+                      btn->setPosition(pos);
+                      btn->setTag(tag);
+                      menu->addChild(btn);
+                  }
+
+                  bool setup(LevelEditorLayer* lel) override {
+                      m_lel = lel;
+                      m_pick.bind(this, &ScriptPopup::onPicked);
+                      this->setTitle("Script Runner");
+
+                      auto folder = Mod::get()->getConfigDir() / "scripts";
+                      (void)file::createDirectoryAll(folder);
+                      if (auto entries = file::readDirectory(folder)) {
+                          for (auto const& path : entries.unwrap()) {
+                              if (path.extension() == ".lua") m_files.push_back(path);
+                          }
+                      }
+                      std::sort(m_files.begin(), m_files.end());
+
+                      m_list = CCMenu::create();
+                      m_list->setPosition({0.f, 0.f});
+                      m_mainLayer->addChild(m_list);
+
+                      auto menu = CCMenu::create();
+                      menu->setPosition({0.f, 0.f});
+                      m_mainLayer->addChild(menu);
+                      button(menu, "Run clipboard", {95.f, 30.f}, menu_selector(ScriptPopup::onClipboard));
+                      button(menu, "Pick file", {215.f, 30.f}, menu_selector(ScriptPopup::onPick));
+                      button(menu, "Next", {295.f, 30.f}, menu_selector(ScriptPopup::onNext));
+
+                      this->showPage();
+                      return true;
+                  }
+
+                  void showPage() {
+                      m_list->removeAllChildren();
+                      int start = m_page * PER_PAGE;
+                      for (int i = start; i < static_cast<int>(m_files.size()) && i < start + PER_PAGE; i++) {
+                          auto name = m_files[i].stem().string().substr(0, 24);
+                          button(m_list, name.c_str(), {170.f, 160.f - (i - start) * 30.f}, menu_selector(ScriptPopup::onFile), i);
+                      }
+                      if (m_files.empty()) {
+                          auto label = CCLabelBMFont::create("Copy a script, then tap Run clipboard", "bigFont.fnt");
+                          label->setScale(.4f);
+                          label->setPosition({170.f, 115.f});
+                          m_list->addChild(label);
+                      }
+                  }
+
+                  void runFile(std::filesystem::path const& path) {
+                      if (auto code = file::readString(path)) runCode(m_lel, code.unwrap());
+                      else FLAlertLayer::create("Script Runner", "Could not read that file.", "OK")->show();
+                  }
+
+                  void onClipboard(CCObject*) { runCode(m_lel, geode::utils::clipboard::read()); }
+                  void onFile(CCObject* sender) { runFile(m_files.at(sender->getTag())); }
+
+                  void onNext(CCObject*) {
+                      if (m_files.empty()) return;
+                      m_page = (m_page + 1) % ((static_cast<int>(m_files.size()) + PER_PAGE - 1) / PER_PAGE);
+                      this->showPage();
+                  }
+
+                  void onPick(CCObject*) {
+                      file::FilePickOptions options;
+                      options.filters.push_back({"Lua scripts", {"*.lua", "*.txt"}});
+                      m_pick.setFilter(file::pick(file::PickMode::OpenFile, options));
+                  }
+
+                  void onPicked(Task<Result<std::filesystem::path>>::Event* event) {
+                      auto value = event->getValue();
+                      if (value && value->isOk()) this->runFile(value->unwrap());
+                  }
+
+              public:
+                  static ScriptPopup* create(LevelEditorLayer* lel) {
+                      auto ret = new ScriptPopup();
+                      if (ret->initAnchored(340.f, 230.f, lel)) {
+                          ret->autorelease();
+                          return ret;
+                      }
+                      delete ret;
+                      return nullptr;
+                  }
+              };
+          }
+
+          class $modify(ScriptPauseLayer, EditorPauseLayer) {
+              bool init(LevelEditorLayer* lel) {
+                  if (!EditorPauseLayer::init(lel)) return false;
+
+                  auto sprite = ButtonSprite::create("Scripts");
+                  sprite->setScale(.6f);
+                  auto button = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(ScriptPauseLayer::onScripts));
+                  auto menu = CCMenu::create();
+                  menu->setID("script-menu"_spr);
+                  menu->addChild(button);
+                  button->setPosition({0.f, 0.f});
+                  auto size = CCDirector::get()->getWinSize();
+                  menu->setPosition({size.width / 2.f, size.height - 20.f});
+                  this->addChild(menu, 10);
+                  return true;
+              }
+
+              void onScripts(CCObject*) {
+                  ScriptPopup::create(m_editorLayer)->show();
+              }
+          };
+          END_OF_FILE
       - uses: geode-sdk/build-geode-mod@main
         with:
           sdk: given
